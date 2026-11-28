@@ -79,13 +79,14 @@ before the push, and moved in.
 ## Performance
 
 In its proper domain — a high-throughput MPMC queue moving pointers or
-integers between threads, the operating mode of most task queues and thread
-pool schedulers — this design outpaces five open-source MPMC queues on a
-two-socket Granite Rapids Xeon (256 hardware threads, measured November
-2026) at every thread count from 4 to 256, by 5x to 240x. At 2 threads the
-picture is mixed: with the default packed slots this queue beats four of the
-five but loses 2.5x to the best single-CAS ring (Rigtorp's); with 128-byte
-slots it beats all five there too, by 2.5x to 42x.
+integers between threads, where the work done on each dequeued item is very
+short, or the threads that dequeue are not the ones doing the work — this
+design outpaces five open-source MPMC queues on a two-socket Granite Rapids
+Xeon (256 hardware threads, measured November 2026) at every thread count from
+4 to 256, by 5x to 240x. At 2 threads the picture is mixed: with the default
+packed slots this queue beats four of the five but loses 2.5x to the best
+single-CAS ring (Rigtorp's); with 128-byte slots it beats all five there too,
+by 2.5x to 42x.
 
 What it does NOT do is scale with the thread count, and neither does anything
 else in the comparison. Every push and every pop here goes through one of

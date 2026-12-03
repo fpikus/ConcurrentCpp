@@ -29,7 +29,10 @@
 // the hooks compiled in; for a thread that owns no Gate a hook is, in an
 // optimized build, one thread-local load and a branch (the sanitizer builds
 // here are -O0, and pay a call). Production builds never define the macro
-// and get no code at all for the hook points.
+// and get no code at all for the hook points. The queue header must stay the
+// first include of this file: if another include pulled it in before the
+// #define below, its empty default would win and nothing would park
+// (ForcedInterleaving.HooksCompiledIn detects that).
 enum class RingQueueHook {
     NONE,               // no point: a Gate with stop_at == NONE parks nowhere
     PUSH_LOADED,        // push: slot state loaded under the tail lock, before deciding
@@ -53,6 +56,7 @@ static void ring_queue_hook(RingQueueHook point);
 #include <numeric>
 #include <set>
 #include <stdlib.h>
+#include <sys/prctl.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -69,7 +73,11 @@ static void ring_queue_hook(RingQueueHook point);
 //      single-threaded cannot be salvaged by careful synchronization.
 //   2. Type-behavior tests -- copy-vs-move on push, destructor accounting,
 //      move-only value types. These verify the queue manages element lifetimes
-//      correctly, independent of concurrency.
+//      correctly, independent of concurrency. With them: the compile-time
+//      checks of what the queue accepts (nothrow requirements, the separation
+//      of the key-only and key-value interfaces) and death tests of the
+//      preconditions it checks at run time (buffer size and alignment, the
+//      reserved key).
 //   3. Concurrency tests (SPSC/MPSC/SPMC/MPMC) -- multiple producer/consumer
 //      threads. These check the *concurrent* contract: every pushed item is
 //      delivered exactly once. NOTE: they deliberately do NOT check FIFO order
@@ -227,7 +235,7 @@ TEST_F(QueueTesterInt, PushFullPop) {
 TEST_F(QueueTesterInt, FifoOrder) {
     // Push a sequence of numbers.
     for (size_t i = 1; i <= capacity; ++i) {
-        queue_.push(i);
+        EXPECT_TRUE(queue_.push(i));
     }
 
     // Pop them and verify they come out in the same order.
@@ -248,7 +256,7 @@ TEST_F(QueueTesterInt, WrapAround) {
 
     // 1. Fill the queue.
     for (size_t i = 1; i <= capacity; ++i) {
-        queue_.push(i);
+        EXPECT_TRUE(queue_.push(i));
     }
 
     // 2. Pop the first half.
@@ -445,7 +453,7 @@ TEST_F(QueueTesterIntString, FillToCapacity) {
 // mismatched across slots).
 TEST_F(QueueTesterIntString, FifoOrder) {
     for (size_t i = 1; i <= capacity; ++i) {
-        queue_.push(i, "value_" + std::to_string(i));
+        EXPECT_TRUE(queue_.push(i, "value_" + std::to_string(i)));
     }
 
     for (size_t i = 1; i <= capacity; ++i) {
@@ -465,7 +473,7 @@ TEST_F(QueueTesterIntString, WrapAround) {
 
     // 1. Fill queue.
     for (size_t i = 1; i <= capacity; ++i) {
-        queue_.push(i, "v" + std::to_string(i));
+        EXPECT_TRUE(queue_.push(i, "v" + std::to_string(i)));
     }
 
     // 2. Pop first half.
@@ -1088,8 +1096,8 @@ TEST_F(QueueTesterMoveOnly, PushAndPopMoveOnly) {
 // an ill-formed call is a false value rather than a compile error). A
 // std::string rvalue is accepted, a std::string lvalue is rejected (its copy
 // constructor can throw), and pop() into an object whose assignment from the
-// value is not noexcept is rejected. A Value type whose own move operations
-// can throw is refused by the class itself (see below).
+// value is not noexcept is rejected. A Value whose destructor can throw is
+// refused by the class itself (see below).
 namespace nothrow_requirements {
     // Two pop() destinations that can be assigned from a std::string: one
     // noexcept (accepted), one not (refused). The pair pins that the refusal
@@ -1133,6 +1141,29 @@ namespace nothrow_requirements {
     static_assert(noexcept(std::declval<RingAtomicMapQueueMPMC<int>&>().push(1)));
     static_assert(noexcept(std::declval<RingAtomicMapQueueMPMC<int>&>().pop()));
 } // namespace nothrow_requirements
+
+// The two queue kinds are separate interfaces: a key-value queue has no
+// key-only push(k)/pop(), and a key-only queue has no push(k, v)/pop(v). The
+// requires-clauses of the members say so; these checks pin it.
+namespace mode_separation {
+    using nothrow_requirements::pushable;
+    using nothrow_requirements::poppable;
+    // key_pushable<Q>: q.push(key) compiles; key_poppable<Q>: q.pop() compiles.
+    template <typename Q>
+    concept key_pushable = requires(Q& q) { q.push(1); };
+    template <typename Q>
+    concept key_poppable = requires(Q& q) { q.pop(); };
+    using kv_queue_t = RingAtomicMapQueueMPMC<int, int>;
+    using key_queue_t = RingAtomicMapQueueMPMC<int>;
+
+    static_assert(!key_pushable<kv_queue_t>);               // key-value queue: no push(k)
+    static_assert(!key_poppable<kv_queue_t>);               // key-value queue: no pop()
+    static_assert(!pushable<key_queue_t, int>);             // key-only queue: no push(k, v)
+    static_assert(!poppable<key_queue_t, int>);             // key-only queue: no pop(v)
+    // The controls: each call compiles on the queue kind it belongs to.
+    static_assert(key_pushable<key_queue_t> && key_poppable<key_queue_t>);
+    static_assert(pushable<kv_queue_t, int> && poppable<kv_queue_t, int>);
+} // namespace mode_separation
 
 // A Value that cannot be moved at all: pushed from an int (constructed in
 // place), popped into an int (converted out), destroyed in its slot. The class
@@ -1181,6 +1212,101 @@ TEST(ElementSizeTest, CacheLineAligned) {
     EXPECT_EQ(0u, queue_t::element_size() % 64u);
     EXPECT_GE(queue_t::element_size(), 64u);
 }
+
+//================================================================================
+// Preconditions (death tests)
+//================================================================================
+// The queue's checked preconditions: a buffer with room for at least 8
+// elements and aligned to element_align() (abort in the constructor, every
+// build), and a key that is not the reserved Key{} (assert in push(), debug
+// builds only). Each test builds what it can in the parent and puts only the
+// violating call inside EXPECT_DEATH. The "threadsafe" death-test style
+// re-executes the binary for the dying child rather than forking a process
+// in which the sanitizer runtime has threads of its own; no_core_dump() runs
+// first in the child, so that the deliberate abort leaves no core dump
+// behind.
+
+// Turn off core dumps for the calling process (the dying child). Marking the
+// process non-dumpable stops the kernel from dumping it at all, including to
+// a crash handler that core_pattern pipes to, which RLIMIT_CORE does not
+// limit.
+static void no_core_dump() {
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+} // no_core_dump()
+
+#ifndef NDEBUG
+// Property: pushing the reserved key Key{} into a key-only queue trips the
+// assert in push(key).
+TEST(ReservedKey, KeyOnlyPushDies) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    using queue_t = RingAtomicMapQueueMPMC<int>;
+    alignas(queue_t::element_align()) static char buffer[8*queue_t::element_size()];
+    queue_t q(buffer, sizeof(buffer));
+    EXPECT_DEATH({ no_core_dump(); (void)q.push(0); }, "Assertion");
+}
+
+// Property: pushing the reserved key Key{} into a key-value queue trips the
+// assert in push(key, value).
+TEST(ReservedKey, KeyValuePushDies) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    using queue_t = RingAtomicMapQueueMPMC<int, std::string>;
+    alignas(queue_t::element_align()) static char buffer[8*queue_t::element_size()];
+    queue_t q(buffer, sizeof(buffer));
+    EXPECT_DEATH({ no_core_dump(); (void)q.push(0, std::string("x")); }, "Assertion");
+}
+#endif // NDEBUG
+
+// The queue the next three tests construct: key-value, with every slot on its
+// own cache line (ALIGN = 64), so that element_align() is 64 and a buffer
+// that is only 16-byte aligned is misaligned.
+using aligned_queue_t = RingAtomicMapQueueMPMC<int, std::string, 8, 64>;
+
+// Property: a buffer that is big enough but not aligned to element_align()
+// aborts the constructor. The buffer is passed at offset 16 of a 64-aligned
+// array, with room for 8 elements, so only the alignment check can fire.
+TEST(ConstructorPreconditions, MisalignedBufferDies) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    static_assert(aligned_queue_t::element_align() == 64);
+    constexpr size_t bytes = 8*aligned_queue_t::element_size();
+    alignas(64) static char buffer[bytes + 64];
+    EXPECT_DEATH({ no_core_dump(); aligned_queue_t q(buffer + 16, bytes); }, "");
+}
+
+// Property: a buffer with room for only 7 elements (the capacity rounds down
+// to 4) aborts the constructor: the minimum is 8 elements.
+TEST(ConstructorPreconditions, SevenElementBufferDies) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    constexpr size_t bytes = 7*aligned_queue_t::element_size();
+    alignas(64) static char buffer[bytes];
+    EXPECT_DEATH({ no_core_dump(); aligned_queue_t q(buffer, bytes); }, "");
+}
+
+// Property: a queue with ALIGN = 64 in an alignas(64) buffer of exactly 8
+// slots works: two full laps of fill, a refused push on the full queue, and a
+// FIFO drain with key and value together. The values are longer than the
+// small-string buffer, so each one owns heap memory that a misplaced
+// construction or destruction would corrupt or leak. Together with the two
+// death tests above this pins the minimum capacity from both sides.
+TEST(ConstructorPreconditions, CacheLineAlignedKeyValueQueue) {
+    constexpr size_t capacity = 8;
+    constexpr size_t bytes = capacity*aligned_queue_t::element_size();
+    alignas(64) static char buffer[bytes];
+    aligned_queue_t q(buffer, bytes);
+    EXPECT_EQ(capacity, q.capacity());
+    // The value of key k: long enough to live on the heap.
+    auto value_of = [](int k) { return std::to_string(k) + std::string(40, 'v'); };
+    for (int lap = 0; lap != 2; ++lap) {
+        const int first = lap*int(capacity) + 1;
+        for (int k = first; k != first + int(capacity); ++k) { EXPECT_TRUE(q.push(k, value_of(k))); }
+        EXPECT_FALSE(q.push(1000, value_of(1000)));       // full
+        for (int k = first; k != first + int(capacity); ++k) {
+            std::string v;
+            EXPECT_EQ(k, q.pop(v));
+            EXPECT_EQ(value_of(k), v);
+        }
+        EXPECT_TRUE(q.empty());
+    } // two laps of the ring
+} // ConstructorPreconditions.CacheLineAlignedKeyValueQueue
 
 //================================================================================
 // Stress Test (many wrap-arounds)
@@ -1839,8 +1965,11 @@ struct TrackedValue {
 // plus the push/pop accounting the forced-interleaving tests check at the end.
 // The queue is owned through a unique_ptr so that a test can deliberately
 // LEAK it when the oracle reports a violation: a protocol that double-claimed
-// a slot has also broken the head <= tail invariant the destructor's drain
-// loop relies on (on a busy-flag protocol that loop then runs ~2^64 times).
+// a slot has also broken an invariant the destructor's drain loop relies on.
+// After a double pop the head is past the tail, and the drain loop runs
+// ~2^64 times (on a busy-flag protocol it does); after a double push the
+// indices are consistent, but an index in [head, tail) holds a value that has
+// already been destroyed, and the drain would destroy it again.
 //   pushed / popped - number of push() calls that returned true / pop() calls
 //                     that returned a key
 //   pushed_sum / popped_sum - sums of the payloads of those elements
@@ -1896,6 +2025,28 @@ struct ForcedQueue {
         EXPECT_EQ(0u, SlotOracle::violations.load()) << "a slot held two live values or destroyed a dead one";
     } // ForcedQueue::check()
 }; // ForcedQueue
+
+// The control for every forced schedule: the hook points are compiled in. If
+// the queue header were included before this file's #define of
+// RING_QUEUE_HOOK, the header's empty default would win, nothing would park,
+// every driver wait would return on `done`, and the schedules would pass or
+// fail for the wrong reason. Here a hooked push must park at PUSH_CLAIMED and
+// still be unfinished when the driver looks.
+TEST(ForcedInterleaving, HooksCompiledIn) {
+    ForcedQueue f;
+    Gate g;
+    bool ok = false;
+    std::thread t = hooked_thread(g, RingQueueHook::PUSH_CLAIMED, [&] { ok = f.push(1, 1); });
+    wait_arrived(g);
+    {
+        std::lock_guard<std::mutex> l(g.m);
+        EXPECT_TRUE(g.arrived && !g.done) << "the push did not park: the hook points are compiled out";
+    }
+    release(g); t.join();
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(1, f.pop(1));
+    f.check();
+} // ForcedInterleaving.HooksCompiledIn
 
 // Schedule 1 (push side): a producer one lap ahead reads a slot while the
 // previous lap's producer commits it and a consumer pops it. Capacity 8, so

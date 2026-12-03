@@ -221,7 +221,9 @@ make run_benchmarks
 
 The compiler, C++ standard and library paths come from `../config.mk`, shared
 by every directory in this repository and written once per machine; binaries
-go to `build/<hostname>/`. Requires Google Benchmark and GoogleTest. The
+go to `build/<hostname>/`. The queue needs C++23 with its library:
+`std::start_lifetime_as_array`, which libstdc++ has from GCC 16 (`g++-16`, or
+`clang++-22` over that libstdc++). Requires Google Benchmark and GoogleTest. The
 Google Benchmark binary (`concurrent_queue_gmbm`) also includes
 `../Spinlock/gb_wall_clock.h` (through `-I../Spinlock`), the wall-clock
 accounting behind its `wall_items_per_second`, `finish_spread` and

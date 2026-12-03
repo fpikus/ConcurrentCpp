@@ -28,11 +28,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <ctime>
+#include <memory>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -70,6 +71,14 @@
 // free by construction, not by optimization. The default definition is
 // header-private: it is #undef'd at the end of the header so it does not
 // leak into includers.
+//
+// One definition of the macro per program: it changes the bodies of the
+// push()/pop() member templates, so two translation units that include this
+// header with different definitions of it and instantiate the same
+// specialization must not be linked together -- an ODR violation that
+// nothing diagnoses. The test's static ring_queue_hook() is acceptable only
+// because the test binary has a single translation unit that includes this
+// header.
 // ---------------------------------------------------------------------------
 #ifndef RING_QUEUE_HOOK
 #define RING_QUEUE_HOOK(point)
@@ -91,17 +100,23 @@
 // "nothing there" to pop()'s caller, and it must never be pushed. In the
 // key-only queue the reservation is also structural: the key is the slot's
 // state word and Key{} is its "empty slot" value, so pushing Key{} advances
-// the tail but leaves a slot no consumer can ever pop past, stranding every
-// element behind it. Both push() overloads enforce the rule with a debug-only
-// assert: it is always a bug in the caller, but correct callers should not
-// pay for the check.
+// the tail but leaves a slot that reads as empty: consumers stop at it, with
+// every element behind it stranded, until the tail wraps around onto it; from
+// then on elements come out in the wrong order and the head and the tail stay
+// one slot out of step. Both push() overloads enforce the rule with a
+// debug-only assert: it is always a bug in the caller, but correct callers
+// should not pay for the check. Keys are compared with ==, which Key must
+// provide (checked at the class, so that a release build, where the assert is
+// compiled out, refuses the same Key types as a debug build).
 //
 // The queue has no exceptions in it, by requirement rather than by luck: every
 // operation it performs on the element types must be nothrow, and the compiler
 // enforces it. Whatever makes every push() or every pop() impossible is
 // refused at the class, not at the first call: a Key that is not
-// nothrow-copyable, and a Value that is not nothrow-destructible (every popped
-// value is destroyed in its slot). What depends on the call stays on the call:
+// nothrow-copyable, nothrow-default-constructible or nothrow-comparable, a
+// Value that is not a cv-unqualified non-array object type (one that push()
+// can construct in the slot and pop() can destroy there), and a Value that is
+// not nothrow-destructible (every popped value is destroyed in its slot). What depends on the call stays on the call:
 // push() accepts only arguments from which Value is nothrow-constructible (a
 // std::string rvalue is fine; a std::string lvalue, whose copy can throw, is
 // rejected), and pop() only an object that Value can be nothrow-assigned into.
@@ -181,11 +196,12 @@
 // consumed) and that claims are in index order on each side:
 //   * A producer at index i sees seq == i - capacity (the previous lap's
 //     producer is still constructing) or i - capacity + 1 (its element is
-//     committed and not yet fully consumed). Either way the element of index
-//     i - capacity is still in the ring, so all capacity slots are taken: the
-//     queue is full, push() returns false. It retries NTRY times first,
-//     because the common transient is a consumer that has claimed the slot
-//     and is a few instructions from releasing it.
+//     committed and not yet fully consumed). Either way the slot is still
+//     occupied by the element of index i - capacity: there is no room at the
+//     tail, push() returns false (see "Note on push() and 'full'" below for
+//     why that is not the same as capacity elements waiting). It retries NTRY
+//     times first, because the common transient is a consumer that has
+//     claimed the slot and is a few instructions from releasing it.
 //   * A consumer at index i sees seq == i (nothing committed at the head: the
 //     producer at index i has not claimed, or has claimed and is still
 //     constructing) or i - capacity + 1 (the consumer of the previous lap is
@@ -255,22 +271,40 @@
 // the regime but stalls the holder, and what that buys depends on the machine
 // (slower still on one, and on another faster at some thread counts and slower
 // at others); a prefetch-for-write of the slot inside the critical section
-// does not help.
+// does not help. These observations, the fair-lock one below included, were
+// made with eight short parks per cycle before the long sleep; spinlock.h's
+// back-off has four.
 //
 // The rule that follows: the store is for the lock. Moving it after the unlock
-// is correct and slower. The effect belongs to this lock's back-off -- with a
-// fair lock (an MCS lock, say) the batching disappears and every variant
-// collapses together -- so a retuned back-off means measuring this again
-// before believing any of it. The measurements are in README.md, under
-// "Performance".
+// is correct, and under contention slower on every machine measured but one
+// (where, in the key-only queue with packed slots, it was faster); the rule
+// is for throughput that holds across machines. The effect belongs to this lock's
+// back-off -- with a fair lock (an MCS lock, say) the batching disappears and
+// every variant collapses together -- so a retuned back-off means measuring
+// this again before believing any of it. The measurements are in README.md,
+// under "Performance".
 //
-// Note on pop() and "empty": the empty answer is a snapshot of the head slot.
-// A producer may have claimed index i and be constructing while another
-// producer's push() at index i + 1 has already committed and returned true,
-// so "pop() returned Key{}" does not mean "every push() that returned before
-// it has been consumed". This is inherent in claiming under the lock and
-// committing outside it; callers that need a stronger guarantee must
-// synchronize outside the queue.
+// Note on pop() and "empty", in the key-value queue: the empty answer is a
+// snapshot of the head slot. A producer may have claimed index i and be
+// constructing while another producer's push() at index i + 1 has already
+// committed and returned true, so "pop() returned Key{}" does not mean "every
+// push() that returned before it has been consumed". This is inherent in
+// claiming under the lock and committing outside it; callers that need a
+// stronger guarantee must synchronize outside the queue. The key-only queue
+// has no such gap: its push() stores the key inside the tail lock, so
+// elements become visible in index order, and a push() that has returned true
+// is visible to every pop() that the caller orders after it (a pop() on
+// another thread that merely starts later by the clock is not ordered after
+// it).
+//
+// Note on push() and "full": in the key-value queue a false return means that
+// the slot at the tail has not been released yet, not that capacity elements
+// are waiting. A consumer that has claimed index i - capacity keeps the slot
+// until its final seq store, and the consumers behind it may meanwhile have
+// emptied the rest of the ring, so push() can return false while pop()
+// returns Key{} and empty() is true, until that consumer finishes. The
+// key-only queue has no such state: its pop() clears the key inside the head
+// lock.
 template <typename Key, typename Value = void,
           size_t NTRY = 8,              // Number of attempts to acquire a slot before giving up
           size_t ALIGN = 0>             // Additional alignment; 64 to align each queue slot on a cache line
@@ -286,7 +320,27 @@ class RingAtomicMapQueueMPMC {
   // comment: nothing in push()/pop() may throw). For the pointers and
   // integers the queue is meant for this holds already; it is stated so the
   // requirement is visible where the others (on Value) are.
-  static_assert(std::is_nothrow_copy_constructible_v<Key> && std::is_nothrow_copy_assignable_v<Key>);
+  // push() and pop() also construct Key{} inside their noexcept bodies (the
+  // reserved key is compared against, stored into a consumed slot, and
+  // returned for "empty"), so that expression must not throw either.
+  static_assert(std::is_nothrow_copy_constructible_v<Key> && std::is_nothrow_copy_assignable_v<Key> &&
+                noexcept(Key{}));
+  // Keys are compared with == (the reserved-key assert in both push()
+  // overloads; the key-only queue's emptiness tests, inside noexcept
+  // functions, so the comparison must not throw). In the key-value queue the
+  // assert is the only use, so without this check a Key with no == would
+  // compile with NDEBUG and fail without it.
+  static_assert(std::equality_comparable<Key> && noexcept(std::declval<const Key&>() == std::declval<const Key&>()));
+  // NTRY is the number of times push() looks at the tail slot; with 0 it
+  // never looks, and every push() fails.
+  static_assert(NTRY > 0);
+  // push() constructs the value in its slot with placement new, which a
+  // const, volatile or reference Value makes impossible, and pop() destroys
+  // it there with ~Value(), which an array Value makes impossible: either way
+  // for every call, so refused here, for the whole class (see the class
+  // comment).
+  static_assert(std::is_same_v<Value, void> ||
+                (std::is_object_v<Value> && !std::is_array_v<Value> && std::is_same_v<std::remove_cv_t<Value>, Value>));
   // In the key-value queue every popped value is destroyed in its slot, and
   // so is every value the destructor drains; a Value whose destructor may
   // throw could never be popped, so it is refused here, for the whole class.
@@ -304,11 +358,11 @@ class RingAtomicMapQueueMPMC {
   // always at least as aligned as any member needs.
   template <typename K, typename V> struct alignas(std::max({ALIGN, alignof(std::atomic<size_t>), alignof(K), alignof(V)})) queue_slot_t {
     std::atomic<size_t> seq;    // Slot state: i (free for index i), i + 1 (committed), i + capacity (free for the next lap)
-    K key;                      // Element key; valid while seq == i + 1
-    V value;                    // Element value; constructed by push, destroyed by pop, valid while seq == i + 1
+    K key;                      // Element key; valid from the commit (seq == i + 1) until the consumer's claim
+    V value;                    // Element value; valid from the commit (seq == i + 1) until the claiming consumer destroys it
   };
   // Key-only specialization: the key atomic alone carries the full slot
-  // state (zero = empty, non-zero = full). Since there is no value to
+  // state (Key{} = empty, any other key = full). Since there is no value to
   // construct/destruct, push/pop do the key store inside the lock and need
   // no sequence number -- the critical section stays tiny (~3-4 cycles of
   // actual work) and each slot shrinks to the size of the key.
@@ -321,45 +375,62 @@ class RingAtomicMapQueueMPMC {
   // Constructor initializes the queue with the span of memory to be used as
   // a ring buffer.  While any size is allowed, the queue will use the
   // largest array of elements whose size is a power of 2 that can fit into
-  // the provided buffer. The buffer must have space for at least 8 elements.
+  // the provided buffer. The buffer must have space for at least 8 elements
+  // and be aligned to element_align() (slots are accessed in place, so a
+  // misaligned buffer misaligns every atomic and every value; when
+  // element_align() exceeds __STDCPP_DEFAULT_NEW_ALIGNMENT__, a plain
+  // new char[] buffer is not enough).
+  // Both are checked: the constructor aborts if either does not hold. The
+  // buffer stays owned by the caller and must outlive the queue.
+  //
+  // Flow: start_slots() checks both preconditions and then begins the
+  // lifetime of the slot array in the buffer; the body constructs every
+  // slot's atomic in its initial state, "free for the first index it serves".
   RingAtomicMapQueueMPMC(void* memory, size_t bytes) :
-    queue_(static_cast<slot_t*>(memory)),
-    capacity_(std::bit_floor(bytes/sizeof(slot_t))),
+    queue_(start_slots(memory, bytes)),
+    capacity_(slot_count(bytes)),
     capacity_mask_(capacity_ - 1)
   {
-    CHECK_GE(capacity_, 8);
-    // Zero-filling puts every key-only slot into the "empty" state (key ==
-    // Key{}). Slot objects are never formally constructed in the caller's
-    // buffer (pedantically UB, accepted by every real compiler; slot_t is not
-    // an implicit-lifetime type because std::atomic's default constructor is
-    // non-trivial, so std::start_lifetime_as_array would not fix it either).
-    // Values in particular exist only between push's placement-new and the
-    // matching explicit destructor call in pop() or ~RingAtomicMapQueueMPMC().
-    ::memset(static_cast<void*>(queue_), 0, capacity_ * sizeof(slot_t));
-    if constexpr (!std::is_same_v<Value, void>) {
-      // A key-value slot is free for the first index it serves, which is its
-      // own position p, so seq must start at p, not 0 (see the slot protocol
-      // in the class comment: seq == i means "free for index i").
-      // relaxed: nothing is published here; the constructor is ordered before
-      // any push/pop by whatever hands the queue to the threads that use it
-      // (thread creation, a lock, ...), as for any object.
-      for (size_t p = 0; p != capacity_; ++p) {
-        queue_[p].seq.store(p, std::memory_order_relaxed);
+    // std::atomic is not an implicit-lifetime type, so start_slots() does not
+    // begin the lifetime of the slots' atomics; each one is constructed here,
+    // in place, where it becomes the member of its slot. Nothing is
+    // published: the constructor is ordered before any push/pop by whatever
+    // hands the queue to the threads that use it (thread creation, a lock,
+    // ...), as for any object.
+    for (size_t p = 0; p != capacity_; ++p) {
+      if constexpr (std::is_same_v<Value, void>) {
+        // A key-only slot is empty when its key is Key{}.
+        std::construct_at(std::addressof(queue_[p].key), Key{});
+      } else {
+        // A key-value slot is free for the first index it serves, which is
+        // its own position p, so seq starts at p, not 0 (see the slot
+        // protocol in the class comment: seq == i means "free for index i").
+        // The key and the value need no initial state: nothing reads either
+        // before a producer has written it.
+        std::construct_at(std::addressof(queue_[p].seq), p);
       }
-    } // if key-value queue
+    } // loop over all slots
   } // RingAtomicMapQueueMPMC()
+
+  // Not copyable or movable: the queue lives in the caller's buffer and is
+  // shared by the threads that use it by address. Deleted here rather than
+  // left to the lock's type.
+  RingAtomicMapQueueMPMC(const RingAtomicMapQueueMPMC&) = delete;
+  RingAtomicMapQueueMPMC& operator=(const RingAtomicMapQueueMPMC&) = delete;
 
   // Destructor drains the queue if there are any elements remaining.
   ~RingAtomicMapQueueMPMC() {
     // Drain remaining elements. For KV queues this runs value destructors
     // that would otherwise leak. No-op if the queue is already empty.
     // No locks: destruction requires exclusive access like any destructor.
-    // head_.i <= tail_.i always holds once threads quiesce (a pop can only
-    // claim a slot some push has committed), and every index in [head_.i,
-    // tail_.i) holds a constructed value: tail_.i advances only when a push
-    // claims the slot, and a push that has claimed always goes on to
-    // construct the value -- there is no exit between the two, since the
-    // constructor cannot throw (enforced on push()).
+    // Once threads quiesce, tail_.i - head_.i (modulo 2^64, so the loop below
+    // compares with != and not <) is the number of elements in the queue and
+    // is in [0, capacity_] (a pop can only claim a slot some push has
+    // committed), and every index in [head_.i, tail_.i) holds a constructed
+    // value: tail_.i advances only when a push claims the slot, and a push
+    // that has claimed always goes on to construct the value -- there is no
+    // exit between the two, since the constructor cannot throw (enforced on
+    // push()).
     for (size_t i = head_.i; i != tail_.i; ++i) {
       slot_t& slot = queue_[i & capacity_mask_];
       if constexpr (!std::is_same_v<Value, void>) {
@@ -374,8 +445,10 @@ class RingAtomicMapQueueMPMC {
   // This method copies or moves the value by the corresponding constructor;
   // the key is copied.
   // The method returns true if the operation was successful, and false if
-  // the queue is full. In the latter case, the value is not moved-from and
-  // is otherwise unchanged.
+  // the slot at the tail is still occupied (the queue is full, or a consumer
+  // of the previous lap has not yet released the slot: see "Note on push()
+  // and 'full'" in the class comment). When it returns false, the value is
+  // not moved-from and is otherwise unchanged.
   //
   // Flow (see the slot protocol in the class comment): under the tail lock,
   // read the sequence number of the slot at tail index i. If it is i, the
@@ -386,7 +459,7 @@ class RingAtomicMapQueueMPMC {
   // instructions from releasing it), then report full.
   template <typename V>
     requires std::is_nothrow_constructible_v<Value, V>
-  bool push(Key key, V&& value) noexcept {
+  [[nodiscard]] bool push(Key key, V&& value) noexcept {
     // Key{} is what pop() returns for "empty" (see the class comment); an
     // element with that key could never be told apart from an empty queue by
     // the caller of pop(). Debug-only: always a caller bug.
@@ -419,7 +492,9 @@ class RingAtomicMapQueueMPMC {
         ++tail_.i;
         l.unlock();     // The slot's sequence number is enough from now on
         RING_QUEUE_HOOK(PUSH_CLAIMED);
-        ::new(&slot.value) Value(std::forward<V>(value));       // Move/copy-constructed in place
+        // The void* of std::addressof: immune to an overloaded operator& on
+        // Value and to a global placement operator new overloaded for Value*.
+        ::new(static_cast<void*>(std::addressof(slot.value))) Value(std::forward<V>(value));    // Move/copy-constructed in place
         RING_QUEUE_HOOK(PUSH_COMMITTING);
         // release: commits the element -- the consumer whose acquire load of
         // seq sees i + 1 also sees the constructed value and the key (written
@@ -438,15 +513,16 @@ class RingAtomicMapQueueMPMC {
   } // push(key, value)
 
   // Push for key-only queue.
-  // Observing key==0 under the tail lock claims the slot: no other producer
-  // can land on it until the ring wraps, and consumers cannot advance head
-  // past a slot whose key is still 0 (pop treats key==0 as empty and bails).
+  // Observing key == Key{} under the tail lock claims the slot: no other
+  // producer can land on it until the ring wraps, and consumers cannot
+  // advance head past a slot whose key is still Key{} (pop treats it as empty
+  // and bails).
   // That means the store-release of the key -- the cross-lock handoff to
   // the consumer -- would be correct outside the critical section too. It
   // stays inside for the lock's sake: see "Why every critical section ends
   // with a store to the slot" in the class comment (the numbers are in
   // README.md).
-  bool push(Key key) noexcept requires std::is_same_v<Value, void> {
+  [[nodiscard]] bool push(Key key) noexcept requires std::is_same_v<Value, void> {
     assert(!(key == Key{}));    // Key{} is the reserved empty-slot marker; see class comment
     std::unique_lock<SpinLock> l(tail_.l);
     // Next slot to store the data into.
@@ -454,7 +530,7 @@ class RingAtomicMapQueueMPMC {
     // If the slot is empty, we can enqueue and increment producer index.
     // Otherwise, the queue is full, bail out.
     // NTRY retries tolerate a consumer that's currently draining this
-    // slot (tail wrapped into a slot whose clear-to-0 hasn't landed yet).
+    // slot (tail wrapped into a slot whose clear to Key{} hasn't landed yet).
     for (size_t i = 0; i != NTRY; ++i) {
       if (slot.key.load(std::memory_order_acquire) == Key{}) {
         slot.key.store(key, std::memory_order_release);
@@ -530,7 +606,7 @@ class RingAtomicMapQueueMPMC {
   } // pop(value)
 
   // Pop for key-only queue. Mirror of key-only push; see that comment for
-  // why the clear-to-0 store sits inside the critical section.
+  // why the clear-to-Key{} store sits inside the critical section.
   Key pop() noexcept requires std::is_same_v<Value, void> {
     std::unique_lock<SpinLock> l(head_.l);
     slot_t& slot = queue_[head_.i & capacity_mask_];
@@ -571,6 +647,30 @@ class RingAtomicMapQueueMPMC {
   } // empty()
 
   private:
+  // The number of slots the queue uses in a buffer of `bytes` bytes: the
+  // largest power of 2 that fits (0 if none does).
+  static constexpr size_t slot_count(size_t bytes) noexcept { return std::bit_floor(bytes/sizeof(slot_t)); }
+
+  // Checks the constructor's preconditions on the caller's buffer (aborts if
+  // it has room for fewer than 8 slots or is not aligned to alignof(slot_t)),
+  // then begins the lifetime of slot_count(bytes) slots in it and returns
+  // the pointer to the first; the queue accesses the slots only through that
+  // pointer. std::start_lifetime_as_array runs no constructor: it begins the
+  // lifetime of the slots (slot_t is an aggregate, hence an implicit-lifetime
+  // type) and of those members whose types are implicit-lifetime too -- a
+  // key-value slot's plain key, whose value nothing reads before a producer
+  // writes it. The atomics are constructed by the constructor's loop. A value
+  // is constructed in its slot by push() with placement new and destroyed by
+  // the matching explicit destructor call in pop() or
+  // ~RingAtomicMapQueueMPMC(). (Where Value is implicit-lifetime, the first
+  // push() into a slot ends the lifetime of an object start_lifetime_as_array
+  // may have created there, without destroying it.)
+  static slot_t* start_slots(void* memory, size_t bytes) noexcept {
+    CHECK_GE(slot_count(bytes), 8);
+    if (reinterpret_cast<std::uintptr_t>(memory) % alignof(slot_t) != 0) std::abort();
+    return std::start_lifetime_as_array<slot_t>(memory, slot_count(bytes));
+  } // start_slots()
+
   slot_t* const queue_;                 // Queue memory (slot_t[capacity_] array)
   const size_t capacity_;               // Current queue capacity (number of elements, always a power of 2)
   const size_t capacity_mask_;          // Cached index bit mask (capacity_ - 1)

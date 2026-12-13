@@ -83,9 +83,9 @@ make                 # benchmarks + unit tests: ASan/TSan, some also optimized
 make run_tests
 ```
 
-Requirements: a recent clang (the per-machine `config.mk` at the top of the
-tree sets the compiler and the C++ standard: `clang++-22` and C++23 as
-shipped),
+Requirements: Linux (every Makefile links `-lrt`), a recent clang (the
+per-machine `config.mk` at the top of the tree sets the compiler and the C++
+standard: `clang++-22` and C++23 as shipped),
 [Google Benchmark](https://github.com/google/benchmark) and
 [GoogleTest](https://github.com/google/googletest); set `GBENCH_DIR` and
 `GTEST_DIR` if they are not in `$HOME/GoogleBench` and `$HOME/GoogleTest`.
